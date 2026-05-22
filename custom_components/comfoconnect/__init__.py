@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import ipaddress
 import logging
 from datetime import timedelta
 
@@ -48,6 +50,17 @@ SIGNAL_COMFOCONNECT_UPDATE_RECEIVED = "comfoconnect_update_{}_{}"
 
 KEEP_ALIVE_INTERVAL = timedelta(seconds=30)
 
+CONNECT_TIMEOUT = 30
+
+
+def _is_ip_address(host: str) -> bool:
+    """Return True if host is a raw IP address rather than a DNS hostname."""
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Set up Zehnder ComfoConnect integration from yaml."""
@@ -69,40 +82,59 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     try:
         bridge = ComfoConnectBridge(hass, entry.data[CONF_HOST], entry.data[CONF_UUID])
-        await bridge.connect(entry.data[CONF_LOCAL_UUID])
-
-    except ComfoConnectNotAllowed:
-        raise ConfigEntryAuthFailed("Access denied")
-
-    except ComfoConnectError as err:
-        raise ConfigEntryError from err
-
-    except AioComfoConnectTimeout as err:
-        # We got a timeout, this can happen when the IP address of the bridge has changed.
-        _LOGGER.warning(
-            'Timeout connecting to bridge "%s", trying discovery again.',
-            entry.data[CONF_HOST],
+        await asyncio.wait_for(
+            bridge.connect(entry.data[CONF_LOCAL_UUID]),
+            timeout=CONNECT_TIMEOUT,
         )
 
+    except asyncio.TimeoutError as err:
+        configured_host = entry.data[CONF_HOST]
+
+        if not _is_ip_address(configured_host):
+            # Host is a DNS name — trust DNS to resolve correctly on the next
+            # retry rather than replacing it with a discovered raw IP.
+            _LOGGER.warning(
+                'Timeout connecting to bridge "%s". Retrying later.',
+                configured_host,
+            )
+            raise ConfigEntryNotReady(f"Timed out connecting to {configured_host}") from err
+
+        # Host is a raw IP — the bridge may have received a new DHCP lease.
+        # Attempt rediscovery by UUID and update the stored IP if found.
+        _LOGGER.warning(
+            'Timeout connecting to bridge "%s", trying discovery again.',
+            configured_host,
+        )
         bridges = await discover_bridges()
         discovered_bridge = next((b for b in bridges if b.uuid == entry.data[CONF_UUID]), None)
         if not discovered_bridge:
             _LOGGER.warning('Unable to discover bridge "%s". Retrying later.', entry.data[CONF_UUID])
             raise ConfigEntryNotReady from err
 
-        # Try again, with the updated host this time
         bridge = ComfoConnectBridge(hass, discovered_bridge.host, entry.data[CONF_UUID])
         try:
-            await bridge.connect(entry.data[CONF_LOCAL_UUID])
+            await asyncio.wait_for(
+                bridge.connect(entry.data[CONF_LOCAL_UUID]),
+                timeout=CONNECT_TIMEOUT,
+            )
 
-            # Update the host in the config entry
+            # Persist the new IP so subsequent startups go directly to the right address.
             hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_HOST: discovered_bridge.host})
+
+        except asyncio.TimeoutError as err2:
+            raise ConfigEntryNotReady from err2
 
         except ComfoConnectNotAllowed:
             raise ConfigEntryAuthFailed("Access denied")
 
-        except ComfoConnectError as err:
-            raise ConfigEntryNotReady from err
+        except ComfoConnectError as err2:
+            raise ConfigEntryNotReady from err2
+
+    except ComfoConnectNotAllowed:
+        raise ConfigEntryAuthFailed("Access denied")
+
+    except ComfoConnectError as err:
+        raise ConfigEntryError from err
 
     hass.data[DOMAIN][entry.entry_id] = bridge
 

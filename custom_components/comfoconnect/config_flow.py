@@ -8,7 +8,11 @@ from typing import Any
 import aiocomfoconnect
 import voluptuous as vol
 from aiocomfoconnect import Bridge
-from aiocomfoconnect.exceptions import ComfoConnectNotAllowed
+from aiocomfoconnect.exceptions import (
+    AioComfoConnectNotConnected,
+    AioComfoConnectTimeout,
+    ComfoConnectNotAllowed,
+)
 from homeassistant import config_entries
 from homeassistant.const import CONF_HOST, CONF_PIN
 from homeassistant.data_entry_flow import FlowResult
@@ -30,6 +34,7 @@ class ComfoConnectConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def __init__(self) -> None:
         """Initialize the Hue flow."""
         self.bridge: Bridge | None = None
+        self.host: str | None = None
         self.local_uuid: str | None = None
         self.discovered_bridges: dict[str, Bridge] | None = None
 
@@ -41,6 +46,7 @@ class ComfoConnectConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_reauth(self, user_input: dict[str, Any] | None = None) -> FlowResult:
         """Handle a flow reauth."""
         self.bridge = Bridge(user_input[CONF_HOST], user_input[CONF_UUID])
+        self.host = user_input[CONF_HOST]
         self.local_uuid = user_input[CONF_LOCAL_UUID]
 
         return await self._register()
@@ -56,6 +62,7 @@ class ComfoConnectConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             # User has selected a discovered bridge
             if user_input[CONF_UUID] is not None:
                 self.bridge = self.discovered_bridges[user_input[CONF_UUID]]
+                self.host = self.bridge.host
 
                 # Don't allow to configure the same bridge twice
                 await self.async_set_unique_id(self.bridge.uuid, raise_on_progress=False)
@@ -86,7 +93,12 @@ class ComfoConnectConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Handle manual bridge setup."""
         errors = {}
         if user_input is not None and user_input[CONF_HOST] is not None:
-            # We need to discover the bridge to get its UUID
+            # Preserve the user-provided host (may be a DNS name or IP).
+            # discover_bridges() returns a Bridge whose .host is the raw IP
+            # reported by the device itself — we must not let that overwrite
+            # the name the user typed.
+            self.host = user_input[CONF_HOST]
+
             bridges = await aiocomfoconnect.discover_bridges(user_input[CONF_HOST])
             if len(bridges) == 0:
                 # Could not discover the bridge
@@ -112,27 +124,47 @@ class ComfoConnectConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             # Generate our own UUID if non is provided
             self.local_uuid = random_uuid_hex()
 
-        # Connect to the bridge
-        await self.bridge._connect(self.local_uuid)
         try:
-            await self.bridge.cmd_start_session(True)
+            await self.bridge._connect(self.local_uuid)
+        except (AioComfoConnectTimeout, AioComfoConnectNotConnected, OSError) as exc:
+            _LOGGER.error("Could not connect to ComfoConnect bridge at %s: %s", self.bridge.host, exc)
+            return self.async_abort(reason="cannot_connect")
 
-        except ComfoConnectNotAllowed:
+        try:
             try:
-                # We probably are not registered yet, lets try to register.
-                await self.bridge.cmd_register_app(
-                    self.local_uuid,
-                    "Home Assistant (%s)" % self.hass.config.location_name,
-                    pin or DEFAULT_PIN,
-                )
+                await self.bridge.cmd_start_session(True)
+            except (AioComfoConnectTimeout, AioComfoConnectNotConnected) as exc:
+                _LOGGER.error("Lost connection to ComfoConnect bridge at %s: %s", self.bridge.host, exc)
+                return self.async_abort(reason="cannot_connect")
 
             except ComfoConnectNotAllowed:
-                # We have tried connecting, but we have an invalid PIN. Ask the user for a new PIN.
-                errors = {"base": "invalid_pin"} if pin is not None else {}
-                return await self.async_step_enter_pin({}, errors)
+                try:
+                    # We probably are not registered yet, lets try to register.
+                    await self.bridge.cmd_register_app(
+                        self.local_uuid,
+                        "Home Assistant (%s)" % self.hass.config.location_name,
+                        pin or DEFAULT_PIN,
+                    )
 
-            # Registration went fine, connect to the bridge again
-            await self.bridge.cmd_start_session(True)
+                except ComfoConnectNotAllowed:
+                    # Invalid PIN. Ask the user for the correct one.
+                    errors = {"base": "invalid_pin"} if pin is not None else {}
+                    return await self.async_step_enter_pin({}, errors)
+
+                except (AioComfoConnectTimeout, AioComfoConnectNotConnected):
+                    # The bridge closes the TCP connection immediately after sending
+                    # NOT_ALLOWED for RegisterAppConfirm. Depending on which async
+                    # task resolves first this surfaces as either ComfoConnectNotAllowed
+                    # (handled above) or a timeout/disconnect. Treat it the same way.
+                    _LOGGER.debug(
+                        "Bridge at %s disconnected after cmd_register_app; treating as invalid PIN",
+                        self.bridge.host,
+                    )
+                    errors = {"base": "invalid_pin"} if pin is not None else {}
+                    return await self.async_step_enter_pin({}, errors)
+
+                # Registration went fine, connect to the bridge again
+                await self.bridge.cmd_start_session(True)
 
         finally:
             # Disconnect
@@ -142,10 +174,15 @@ class ComfoConnectConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self.hass.async_create_task(self.hass.config_entries.async_reload(self.context["entry_id"]))
             return self.async_abort(reason="reauth_successful")
 
+        # Use the user-provided host (DNS name or IP) as the config entry host so
+        # that a DNS name is preserved and not silently replaced by the raw IP that
+        # the bridge reports in its own discovery response.
+        configured_host = self.host or self.bridge.host
+
         return self.async_create_entry(
-            title=self.bridge.host,
+            title=configured_host,
             data={
-                CONF_HOST: self.bridge.host,
+                CONF_HOST: configured_host,
                 CONF_UUID: self.bridge.uuid,
                 CONF_LOCAL_UUID: self.local_uuid,
             },
